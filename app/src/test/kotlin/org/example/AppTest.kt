@@ -21,11 +21,16 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.BroadcastChannel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
@@ -1366,6 +1371,216 @@ class AppTest {
             channel.close()
         }
     }
+
+//    Channel BackPressure
+//    Kadang ada kasus seperti, misalkan ada corotutine a dimana dia mengirim 10 data per detik di channel
+//    Tapi coroutine penerima nya hanya mampu menerima 5 data per detik
+//    Karena coroutine penerima, maka coroutine pengirim nya akan juga ikut lambat
+//    Untungnya di channel itu ada kemampuan untuk melakuakn backrpessure
+//    Jadi Kita bisa menambahkan semacam buffer untuk menahan data yang dikirim berlebihan
+
+//    Channel Buffer
+//    Secara default, channel hanya bisa menampung satu data, artinya jika kita mencoba mengirim data lain ke channel, maka kita harus menunggu data yang ada di ambil
+//    Namun kita bisa menambahkan buffer di dalam channel atau istilahnya capcity, Jadi defaultnya capacity nya adalah 0 (buffer atau antrian yang bisa ditampung
+//    Contoh Constant channel capacity
+//    Channel.UNLIMITED -> Total kapasitas buffer nya Int.MAX_VALUE atau bisa dibilang 9 kuintiliun++ / unlimited
+//    Channel.Conflated ->Total kapasitas datanya adalah -1, jika kita mengirim data a ke channel dan kemudian data a itu belum ada yang mengambil lalu kita mengirim data b lagi, maka data a nya akan dihapus dari channel dan digantikan oleh data b
+//    Channel.RENDEZVOUS -> Tidak memiliki Buffer
+//    Channel.Buffer -> Total kapasitas buffer nya 64 atau sesuai properties
+
+    @Test
+    fun testChannelUnlimited(){
+        runBlocking {
+            val channel = Channel<Int>(capacity = Channel.UNLIMITED)
+            val job = launch {
+                println("Send 1")
+                channel.send(1)
+                println("Send 2") // ini tidak akan error karna buffernya unlimited
+                channel.send(2)
+            }
+
+            job.join()
+            channel.close()
+        }
+    }
+
+    @Test
+    fun testChannelConflated(){
+        runBlocking {
+            val channel = Channel<Int>(capacity = Channel.CONFLATED)
+            val job = launch {
+                println("Send 1")
+                channel.send(1)
+                println("Send 2") // ini tidak akan error karna buffernya unlimited
+                channel.send(2)
+            }
+
+            val job2 = launch {
+                Thread.sleep(1000)
+                println("ini datanya ${channel.receive()}") // yang akan muncul adalah 2
+            }
+
+            joinAll(job, job2)
+            channel.close()
+        }
+    }
+
+//    Channel Buffer Overflow
+//    Walaupun kita sudah menggunakan buffer, ada kalanya buffer sudah penuh, dan sender tetap mengirimkan data
+//    Dalam kasus seperti ini, kita bisa menggunakan beberapa strategy
+//    Untuk mengatur ketika terjadi buffer overflow (kelebih data yang ditampung oleh buffer), kita bisa menggunakan enum BufferOverflow
+//    Inilah contoh beberapa buffer overflow enum
+//    SUSPEND -> Block Sender
+//    DROP_OLDEST -> Hapus data di buffer yang paling lama (paling depan)
+//    DROP_LATEST -> Hapus data di buffer yang paling baru (paling belakang)
+
+    @Test
+    fun testChannelBufferOverflow(){
+        runBlocking {
+            val channel = Channel<Int>(capacity = 10, onBufferOverflow = BufferOverflow.DROP_LATEST)
+            val job = launch {
+                repeat(100) { angka ->
+                    println("Send data ${angka}")
+                    channel.send(angka)
+                }
+            }
+
+            val job2 = launch {
+               repeat(10) {
+                   println("Receive data ${channel.receive()}")
+               }
+            }
+
+            joinAll(job, job2)
+            channel.close()
+        }
+    }
+
+//    Channel Undelivered Element
+//    Kadang ada kasus dimana sebuah channel sudah di close, tetapi ada coroutine yang masih mencoba mengirim data ke channel
+//    Ketika kita memngirim data ke channel yang sudah close, maka secara otomatis channel akan mengebalikan error ClosedSendChannelException
+//    Namun pertanyaan nya, bagaimana dengan data yang sudah dikirim ?
+//    Kita bisa menambah lambda function ketika membuat channel, sebagai fallback ketika sebuah data dikirim dan channel sudah di close, maka fallback tersebut akan dieksekusi
+//    Function fallback tersebut bernama onUndeliveredElement
+
+    @Test
+    fun testUndeliveredElement(){
+        val channel = Channel<Int>(capacity = 10) {value ->
+            println("Undelivered Element $value")
+        }
+
+        channel.close()
+
+        runBlocking{
+            val job = launch{
+                channel.send(10)
+                channel.send(100)
+            }
+
+            job.join()
+        }
+    }
+
+//    Produce Function
+//    Coroutine scope memiliki sebuah funciton bernama produce, ini digunakan untuk membuat sebuah coroutine yang digunakan untuk mengirim data ke channel, sederhananya kita bisa membuat channel secara mudah dengan menggunakan funcion produce ini
+//    Hasil return dari produce adalah ReceiveChannel (parent interface dari Channel), yang hanya bisa digunakan untuk mengambil data
+    @Test
+    fun testProduce(){
+        val scope  = CoroutineScope(Dispatchers.IO)
+        runBlocking {
+            val channel = scope.produce(capacity = 10) {
+                repeat(10) {send(it)}
+            }
+
+            val job = launch {
+                repeat(10) {println("Mendapatkan data ${channel.receive()}")}
+            }
+        }
+    }
+
+//    Broadcast Channel
+//    Secara default channel hanya boleh memilih 1 receiver
+//    Namun kotlin coroutine mendukung broadcast channel, ini adalah channel khusus yang receiver nya bisa lebih dari satu
+//    Setiap kita mengiirm data ke channel ini, secara otomatis semua receiver bisa mendapatkan data tersebut
+//    Broadcast Channel memiliki function openSubscription() untuk membuat Receive Channel baru
+//    Broadcast Channel tidak mendukung kapasitas buffer 0 dan UNLIMITED
+
+    //    SharedFlow & StateFlow (Pengganti BroadcastChannel)
+//    Sebelumnya kita menggunakan BroadcastChannel untuk mengirim data ke banyak subscriber sekaligus, namun BroadcastChannel sudah deprecated
+//    Sebagai gantinya, Kotlin Coroutines menyediakan SharedFlow (untuk menyiarkan event/data) dan StateFlow (untuk menyimpan & menyiarkan state terbaru)
+//    Sederhananya, semua subscriber yang melakukan collect akan menerima data yang sama secara bersamaan (hot stream)
+
+    @Test
+    fun testSharedFlow() {
+        val scope = CoroutineScope(Dispatchers.IO)
+        // MutableSharedFlow digunakan untuk mengirim data (emit), mirip seperti send() di BroadcastChannel
+        val sharedFlow = MutableSharedFlow<Int>()
+
+        // Producer: mengirimkan data ke SharedFlow
+        scope.launch {
+            repeat(10) {
+                println("Mengirim data $it")
+                sharedFlow.emit(it)
+                delay(1000)
+            }
+        }
+
+        // Subscriber 1: mendengarkan data dari SharedFlow
+        scope.launch {
+            sharedFlow.collect {
+                println("Subscriber 1 mendapatkan data $it")
+            }
+        }
+
+        // Subscriber 2: mendengarkan data yang sama secara bersamaan
+        scope.launch {
+            sharedFlow.collect {
+                println("Subscriber 2 mendapatkan data $it")
+            }
+        }
+
+        runBlocking {
+            delay(11000)
+        }
+    }
+
+//    StateFlow
+//    StateFlow adalah turunan khusus dari SharedFlow yang wajib memiliki nilai awal (initial value)
+//    Cocok digunakan jika kita hanya peduli pada data/state paling terakhir, mirip seperti ConflatedBroadcastChannel dulu
+
+    @Test
+    fun testStateFlow() {
+        val scope = CoroutineScope(Dispatchers.IO)
+        // Wajib diisi nilai awal, misalnya 0
+        val stateFlow = MutableStateFlow(0)
+
+        // Producer: mengubah value StateFlow
+        scope.launch {
+            repeat(5) {
+                delay(1000)
+                stateFlow.value = it + 1
+            }
+        }
+
+        // Subscriber 1
+        scope.launch {
+            stateFlow.collect {
+                println("Subscriber 1 menerima state: $it")
+            }
+        }
+
+        // Subscriber 2
+        scope.launch {
+            stateFlow.collect {
+                println("Subscriber 2 menerima state: $it")
+            }
+        }
+
+        runBlocking {
+            delay(6000)
+        }
+    }
+
 }
 
 
