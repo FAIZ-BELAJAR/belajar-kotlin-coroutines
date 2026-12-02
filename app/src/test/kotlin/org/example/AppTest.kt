@@ -24,7 +24,9 @@ import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.BroadcastChannel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.actor
 import kotlinx.coroutines.channels.produce
+import kotlinx.coroutines.channels.ticker
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -41,6 +43,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -1366,7 +1369,7 @@ class AppTest {
                 println("Receive ${channel.receive()}")
                 println("Receive ${channel.receive()}")
             }
-            
+
             joinAll(job1, job2)
             channel.close()
         }
@@ -1498,6 +1501,55 @@ class AppTest {
         }
     }
 
+
+//  Actor
+//  Saat kita menggunakan produce() function, kita membuat coroutine sekaligus sebagai channel sender nya
+//  Untuk membuat coroutine sekaligus channel receiver, kita bisa menggunakan actor() function
+//  Konsep seperti dikenal dengan konsep Actor Model
+
+    @Test
+    fun testActor(){
+        val scope  = CoroutineScope(Dispatchers.IO)
+        runBlocking {
+            val sendChannel = scope.actor<Int>(capacity = 10) {
+                repeat(10){ println("Receive ${receive()}")}
+            }
+
+            val job = launch {
+                repeat(10) {sendChannel.send(it)}
+            }
+
+            joinAll(job)
+            sendChannel.close()
+        }
+    }
+
+//    Ticker Function
+//    ticker adalah function yang bisa kita gunakan untuk membuat channel mirip dengan timer
+//    Dengan ticker, kita bisa menentukan sebuah pesan akan dikirim dalam waktu timer yang sudah kita tentukan
+//    Ini cocok jika kita ingin membuat timer, menggunakan coroutine dan channel
+//    Return value dari ticker function adalah ReceiveChannel<Unit>, dan setiap kita receive data, datanya hanya berupa data null
+
+    @Test
+    fun testTicker(){
+        val receiveChannel = ticker(delayMillis = 1000)
+        runBlocking {
+            val job = launch {
+                repeat(10) {
+                    receiveChannel.receive()
+                    println(Date())
+                }
+            }
+            job.join()
+            receiveChannel.cancel()
+        }
+    }
+
+//    Shared Flow vs Flow
+//    Shared Flow adalah turunan dari Flow, sehingga apa yang bisa dilakukan di Flow, bisa juga dilakukan di Shared Flow
+//    Kemampuan Shared Flow yang tidak dimiliki oleh Flow adalah, pada Shared Flow, kita bisa membuat lebih dari satu receiver
+//    Selain itu Shared Flow bersifat aktif atau hot, yang artinya ketika kita mengirim data ke Shared Flow, data langsung dikirim ke receiver tanpa perlu di collect terlebih dahulu oleh si receiver
+
 //    Broadcast Channel
 //    Secara default channel hanya boleh memilih 1 receiver
 //    Namun kotlin coroutine mendukung broadcast channel, ini adalah channel khusus yang receiver nya bisa lebih dari satu
@@ -1505,10 +1557,14 @@ class AppTest {
 //    Broadcast Channel memiliki function openSubscription() untuk membuat Receive Channel baru
 //    Broadcast Channel tidak mendukung kapasitas buffer 0 dan UNLIMITED
 
-    //    SharedFlow & StateFlow (Pengganti BroadcastChannel)
-//    Sebelumnya kita menggunakan BroadcastChannel untuk mengirim data ke banyak subscriber sekaligus, namun BroadcastChannel sudah deprecated
-//    Sebagai gantinya, Kotlin Coroutines menyediakan SharedFlow (untuk menyiarkan event/data) dan StateFlow (untuk menyimpan & menyiarkan state terbaru)
-//    Sederhananya, semua subscriber yang melakukan collect akan menerima data yang sama secara bersamaan (hot stream)
+//    Broadcast Channel
+//    Shared Flow mulai dikenalkan di Kotlin 1.4
+//    Shared Flow dirancang sebagai pengganti Broadcast Channel
+//    Shared Flow adalah turunan dari Flow, sehingga mendukung semua Flow operator, hal ini yang sangat membedakan dengan Channel yang hanya bisa menggunakan receive() untuk menerima data, di Shared Flow, kita bisa melakukan operasi apapun bawaan dari Flow Operator
+//    Shared Flow mendukung configurable buffer overflow strategy karena bisa menggunakan Flow Operator
+//    Shared Flow bukanlah channel, sehingga tidak ada operasi close
+//    Untuk membuat receiver dari Shared Flow, kita bisa menggunakan function asSharedFlow()
+
 
     @Test
     fun testSharedFlow() {
@@ -1544,9 +1600,14 @@ class AppTest {
         }
     }
 
+
 //    StateFlow
 //    StateFlow adalah turunan khusus dari SharedFlow yang wajib memiliki nilai awal (initial value)
 //    Cocok digunakan jika kita hanya peduli pada data/state paling terakhir, mirip seperti ConflatedBroadcastChannel dulu
+//    Pada State Flow, receiver hanya akan menerima data paling baru
+//    Jadi jika ada receiver yang sangat lambat dan sender mengirim data terlalu cepat, yang akan diterima oleh receiver adalah data paling akhir
+//    Untuk mendapatkan data statenya, kita bisa menggunakan field value di State Flow
+//    Untuk membuat receiver kita bisa menggunakan asStateFlow()
 
     @Test
     fun testStateFlow() {
@@ -1580,6 +1641,46 @@ class AppTest {
             delay(6000)
         }
     }
+
+//    Select Channel
+//    select Function memungkinkan kita untuk menunggu beberapa suspending function dan memilih yang pertama datanya tersedia
+//    select Function bisa digunakan di Deffered dan juga Channel
+//    Untuk Deffered, kita bisa menggunakan onAwait
+//    dan untuk ReceiveChannel, kita bisa menggunakan onReceive
+
+    @Test
+    fun testSelectDeffered() {
+        val scope  = CoroutineScope(Dispatchers.IO)
+        val deffered1 = scope.async {delay(1000); 1000}
+        val deffered2 = scope.async {delay(2000); 2000}
+
+        runBlocking {
+            val win = select<Int> {
+                deffered1.onAwait{angka -> angka}
+                deffered2.onAwait{angka -> angka}
+            }
+
+            println("Win $win")
+        }
+    }
+
+    @Test
+    fun testSelectChannel() {
+        val scope  = CoroutineScope(Dispatchers.IO)
+        val channel1 = scope.produce {delay(1000); send(1000)}
+        val channel2 = scope.produce {delay(2000); send(2000)}
+
+        runBlocking {
+            val win = select<Int> {
+                channel1.onReceive{angka -> angka}
+                channel2.onReceive{angka -> angka}
+            }
+
+            println("Win $win")
+        }
+    }
+
+
 
 }
 
